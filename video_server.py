@@ -335,7 +335,7 @@ p{color:#888;font-size:.8rem;margin:0 0 16px}
 </style></head><body>
 <form method="post" action="/login">
 <h1>Comfy Media</h1>
-<p>Enter the site password to open the gallery.</p>
+<p>Enter the site password to open the gallery. If the site just failed to load, wait about 30 seconds and refresh -- the free Render instance sleeps when idle.</p>
 <input type="password" name="password" placeholder="Password" autofocus>
 <button type="submit">Enter</button>
 </form></body></html>

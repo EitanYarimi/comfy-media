@@ -881,6 +881,19 @@ class ColabLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(video_server.find_colab_link(root=tmp, storage='local'))
 
+    def test_docker_copies_run_html(self):
+        src = (Path(ROOT) / 'Dockerfile').read_text()
+        self.assertIn('run.html', src)
+        self.assertIn('index.html', src)
+        self.assertIn('photos.html', src)
+
+    def test_gallery_retries_render_wake(self):
+        index = (Path(ROOT) / 'index.html').read_text()
+        photos = (Path(ROOT) / 'photos.html').read_text()
+        self.assertIn('function fetchWithWake', index)
+        self.assertIn('function fetchWithWake', photos)
+        self.assertIn('Waking cloud server', index)
+
 
 if __name__ == '__main__':
     unittest.main()

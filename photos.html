@@ -651,6 +651,34 @@ function getPhotoByVid(vid) {
     return allPhotos.find(p => p.path === key || p.name === key);
 }
 function showLoading() { document.getElementById('photoGrid').innerHTML = '<div class="loading-spinner"></div>'; }
+function cloudLoadHint() {
+    if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
+        return 'Open via <strong>http://localhost:8080/photos.html</strong> after starting the server.';
+    }
+    return 'The Render app sleeps when idle. Wait about 30 seconds and refresh if you saw a 503.';
+}
+async function fetchWithWake(url, opts) {
+    let lastErr;
+    for (let i = 0; i < 8; i++) {
+        try {
+            const resp = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+            if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+                lastErr = new Error('Cloud server is waking up (HTTP ' + resp.status + ')');
+                const stats = document.getElementById('stats');
+                if (stats) stats.textContent = 'Waking cloud server… ' + (i + 1) + '/8';
+                await new Promise(r => setTimeout(r, 4000 + i * 1500));
+                continue;
+            }
+            return resp;
+        } catch (err) {
+            lastErr = err;
+            const stats = document.getElementById('stats');
+            if (stats) stats.textContent = 'Waking cloud server…';
+            await new Promise(r => setTimeout(r, 4000 + i * 1500));
+        }
+    }
+    throw lastErr || new Error('Cloud server did not wake');
+}
 function getThumbSrc(photo) {
     const base = photo.url.replace(serverBaseUrl + '/', serverBaseUrl + '/thumb/');
     const m = photo.date instanceof Date ? photo.date.getTime() : 0;
@@ -767,9 +795,9 @@ async function loadFromServer(isPoll = false, forceRefresh = false) {
         const url = forceRefresh
             ? serverBaseUrl + '/api/photos?summary=1&refresh=1'
             : serverBaseUrl + '/api/photos?summary=1';
-        const resp = await fetch(url);
+        const resp = await fetchWithWake(url);
         if (!resp.ok) {
-            throw new Error(`Server returned ${resp.status}. Is video_server.py running?`);
+            throw new Error(`Server returned ${resp.status}`);
         }
         const data = await resp.json();
         if (data.error && !data.total) {
@@ -802,7 +830,7 @@ async function loadFromServer(isPoll = false, forceRefresh = false) {
         }
     } catch (err) {
         document.getElementById('photoGrid').innerHTML =
-            `<div class="empty-state"><div class="icon">⚠️</div><h2>Could not load photos</h2><p style="color:#666;margin-top:8px;font-size:0.85rem">${escapeHtml(err.message)}<br><br>Open via <strong>http://localhost:8080/photos.html</strong> after starting the server.</p></div>`;
+            `<div class="empty-state"><div class="icon">⚠️</div><h2>Could not load photos</h2><p style="color:#666;margin-top:8px;font-size:0.85rem">${escapeHtml(err.message)}<br><br>${cloudLoadHint()}</p></div>`;
         document.getElementById('stats').textContent = '';
     }
 }

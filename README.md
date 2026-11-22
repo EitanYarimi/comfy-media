@@ -41,11 +41,11 @@ In cloud mode the Python server is a **gateway**: it lists your Drive folder, th
    - `SITE_PASSWORD` — a password for the public site
 4. Deploy. URL will look like `https://comfy-media.onrender.com`.
 
-Open the URL, enter the password, then `/index.html` (videos) or `/photos.html`.
+Open the URL, enter the password, then `/index.html` (videos), `/photos.html`, or `/run.html` (Remix).
 
 `VIDEO_DIR` defaults to `output/video` and `PHOTO_DIRS` to `output` (paths inside the shared ComfyUI folder).
 
-**Note:** Free Render services sleep after ~15 min idle; first load may take ~30s to wake up.
+**Note:** Free Render services sleep after ~15 min idle and return **503** until they wake. First load may take ~30s. GitHub Action `Keep Render awake` pings `/healthz` so the instance stays up.
 
 ---
 
