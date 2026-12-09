@@ -175,6 +175,13 @@ _PREWARM_DEFAULT = '0' if STORAGE_MODE == 'drive' else '1'
 PREWARM_ENABLED = os.environ.get('MEDIA_PREWARM', _PREWARM_DEFAULT).lower() not in ('0', 'false', 'no')
 THUMB_MEMORY_LIMIT = 64 * 1024 * 1024
 STREAM_CACHE_MAX_BYTES = int(os.environ.get('MEDIA_STREAM_CACHE_GB', '20')) * 1024 ** 3
+# Playback used to stream straight off Google Drive at whatever pace the
+# browser was reading. The player then fills about 10–15s and freezes on the
+# next read. A background copy keeps pulling, and each response is a short
+# slice that is already on local disk.
+PLAYBACK_SLICE_BYTES = max(256 * 1024, int(os.environ.get('PLAYBACK_SLICE_MB', '8')) * 1024 * 1024)
+PLAYBACK_MIN_BYTES = 256 * 1024
+PLAYBACK_WAIT_SEC = 20.0
 # Drive mode: keep the first N MB of recently played files so the next open starts from disk.
 DRIVE_PREFIX_CACHE_DIR = CACHE_ROOT / 'drive_prefix'
 DRIVE_PREFIX_BYTES = max(1, int(os.environ.get('DRIVE_PREFIX_CACHE_MB', '4'))) * 1024 * 1024
@@ -908,7 +915,11 @@ def _build_faststart(filepath):
 def prune_stream_cache():
     """Faststart copies are full-size, so keep the cache under a size budget."""
     try:
-        files = [(f, f.stat()) for f in STREAM_CACHE_DIR.glob('*') if f.is_file()]
+        files = [
+            (f, f.stat())
+            for f in STREAM_CACHE_DIR.glob('*')
+            if f.is_file() and not f.name.endswith('.part')
+        ]
     except OSError:
         return
     total = sum(st.st_size for _f, st in files)
@@ -1134,6 +1145,479 @@ def resolve_stream_path(filepath):
     if filepath.suffix.lower() == '.mp4' and moov_at_end(filepath):
         schedule_faststart(filepath)
     return filepath
+
+
+_ahead_lock = threading.Lock()
+_ahead_copies = {}
+_ahead_preferred = None
+
+
+def _is_local_cache(path):
+    """True when the file is already a local faststart/stream copy."""
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = Path(path)
+    for root in (STREAM_CACHE_DIR, LEGACY_STREAM_CACHE_DIR):
+        try:
+            resolved.relative_to(Path(root).resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _request_is_playback(handler):
+    """The watching player asks with ?play=1. Prefetch must not steal the read."""
+    raw = getattr(handler, 'path', '') or ''
+    try:
+        query = parse_qs(urlparse(raw).query)
+    except Exception:
+        return False
+    return (query.get('play') or [''])[0] == '1'
+
+
+class _AheadCopy:
+    """Copy a video onto local disk faster than the player consumes it."""
+
+    def __init__(self, key, size, dest, read_at):
+        self.key = key
+        self.size = int(size)
+        self.dest = Path(dest)
+        self.part = self.dest.with_name(self.dest.name + '.part')
+        self.read_at = read_at
+        self.ready = 0
+        self.done = False
+        self.error = None
+        self.cond = threading.Condition()
+        self.thread = None
+        self._stop = False
+
+    def ready_bytes(self):
+        with self.cond:
+            return self.size if self.done else self.ready
+
+    def local_file(self):
+        if self.done and self.dest.is_file():
+            return self.dest
+        return self.part
+
+    def seed(self, data):
+        """Drop bytes we already have (Drive prefix) so playback can start now."""
+        if not data:
+            return
+        with self.cond:
+            if self.ready or self.done or self.thread:
+                return
+            payload = bytes(data[:self.size])
+            try:
+                self.dest.parent.mkdir(parents=True, exist_ok=True)
+                self.part.write_bytes(payload)
+            except OSError as exc:
+                self.error = str(exc)
+                self.cond.notify_all()
+                return
+            self.ready = len(payload)
+            if self.ready >= self.size:
+                self.done = True
+            self.cond.notify_all()
+        if self.done:
+            try:
+                os.replace(self.part, self.dest)
+            except OSError:
+                pass
+
+    def start(self):
+        with self.cond:
+            if self.done:
+                return
+            if self.thread and self.thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run, name=f'ahead-{self.key[:12]}', daemon=True,
+            )
+            self.thread = thread
+        thread.start()
+
+    def touch(self):
+        """This file is the one on screen, so its copy reads before any other."""
+        global _ahead_preferred
+        with _ahead_lock:
+            _ahead_preferred = self.key
+
+    def wait_until(self, nbytes, timeout):
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self.cond:
+            while self.ready < nbytes and not self.done and not self.error:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return self.ready >= nbytes or self.done
+                self.cond.wait(timeout=left)
+            return self.ready >= nbytes or self.done
+
+    def _preferred(self):
+        with _ahead_lock:
+            preferred = _ahead_preferred
+        return preferred in (None, self.key)
+
+    def _run(self):
+        try:
+            self.dest.parent.mkdir(parents=True, exist_ok=True)
+            if self.dest.is_file() and self.dest.stat().st_size == self.size:
+                with self.cond:
+                    self.ready = self.size
+                    self.done = True
+                    self.cond.notify_all()
+                return
+            if self.ready >= self.size:
+                self._finish()
+                return
+            if not self.part.exists():
+                self.part.write_bytes(b'')
+            idle = None
+            while not self._stop and not self.done:
+                if not self._preferred():
+                    # Another clip is on screen. Step aside so we don't
+                    # keep a second Drive read open, and resume later.
+                    if idle is None:
+                        idle = time.monotonic()
+                    elif time.monotonic() - idle > 30:
+                        return
+                    time.sleep(0.05)
+                    continue
+                idle = None
+                if not self._read_chunk():
+                    return
+        except Exception as exc:
+            with self.cond:
+                self.error = str(exc)
+                self.cond.notify_all()
+        finally:
+            close = getattr(self.read_at, 'close', None)
+            if close:
+                close()
+
+    def _read_chunk(self):
+        global _active_streams
+        with self.cond:
+            offset = self.ready
+            if self.done:
+                return False
+        if offset >= self.size:
+            self._finish()
+            return False
+        n = min(4 * 1024 * 1024, self.size - offset)
+        with _active_streams_lock:
+            _active_streams += 1
+        try:
+            data = self.read_at(offset, n) or b''
+        finally:
+            with _active_streams_lock:
+                _active_streams -= 1
+        if not data:
+            with self.cond:
+                self.error = 'read failed'
+                self.cond.notify_all()
+            return False
+        with open(self.part, 'r+b') as out:
+            out.seek(offset)
+            out.write(data)
+            out.flush()
+        with self.cond:
+            self.ready = offset + len(data)
+            self.cond.notify_all()
+        if self.ready >= self.size:
+            self._finish()
+            return False
+        return True
+
+    def _finish(self):
+        try:
+            if self.part.is_file():
+                os.replace(self.part, self.dest)
+        except OSError:
+            pass
+        with self.cond:
+            self.ready = self.size
+            self.done = True
+            self.error = None
+            self.cond.notify_all()
+        try:
+            prune_stream_cache()
+        except Exception:
+            pass
+
+
+def _prefer_key(key):
+    global _ahead_preferred
+    with _ahead_lock:
+        _ahead_preferred = key
+
+
+def _other_playback_active(key):
+    with _ahead_lock:
+        preferred = _ahead_preferred
+        if preferred in (None, key):
+            return False
+        other = _ahead_copies.get(preferred)
+    return bool(other and not other.done and not other.error)
+
+
+def _ensure_ahead(key, size, dest, read_at, seed_bytes=None):
+    with _ahead_lock:
+        current = _ahead_copies.get(key)
+        alive = bool(current and current.thread and current.thread.is_alive())
+        if current and current.size == size and not current.error and (current.done or alive or current.ready):
+            copy = current
+            fresh = False
+        else:
+            if len(_ahead_copies) > 48:
+                for old_key, old in list(_ahead_copies.items()):
+                    if old.done or old.error:
+                        _ahead_copies.pop(old_key, None)
+                    if len(_ahead_copies) <= 32:
+                        break
+            copy = _AheadCopy(key, size, dest, read_at)
+            _ahead_copies[key] = copy
+            fresh = True
+    if fresh and seed_bytes:
+        copy.seed(seed_bytes)
+    if dest.is_file() and not copy.done:
+        try:
+            if dest.stat().st_size == size:
+                with copy.cond:
+                    copy.ready = size
+                    copy.done = True
+                    copy.cond.notify_all()
+        except OSError:
+            pass
+    copy.start()
+    return copy
+
+
+def _file_read_at(path):
+    """One open handle so a cloud file keeps streaming instead of restarting."""
+    state = {'fh': None}
+
+    def read_at(offset, n):
+        fh = state['fh']
+        if fh is None:
+            fh = open(path, 'rb')
+            state['fh'] = fh
+        fh.seek(offset)
+        return fh.read(n)
+
+    def close():
+        fh = state.pop('fh', None)
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    read_at.close = close
+    return read_at
+
+
+def _file_direct(path):
+    def read(offset, n):
+        with open(path, 'rb') as fh:
+            fh.seek(offset)
+            return fh.read(n)
+    return read
+
+
+def _drive_read_at(file_id):
+    def read_at(offset, n):
+        end = offset + n - 1
+        resp = get_drive_storage().open_media(file_id, f'bytes={offset}-{end}', timeout=60)
+        try:
+            if getattr(resp, 'status_code', 0) not in (200, 206):
+                return b''
+            parts = []
+            got = 0
+            for chunk in resp.iter_content(256 * 1024):
+                if not chunk:
+                    continue
+                parts.append(chunk)
+                got += len(chunk)
+                if got >= n:
+                    break
+            return b''.join(parts)[:n]
+        finally:
+            resp.close()
+    return read_at
+
+
+def _send_file_range(handler, path, content_type, start, end, file_size):
+    length = end - start + 1
+    handler.send_response(206)
+    handler.send_header('Content-Type', content_type)
+    handler.send_header('Content-Length', str(length))
+    handler.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+    handler.send_header('Accept-Ranges', 'bytes')
+    handler.send_header('Cache-Control', 'public, max-age=3600')
+    handler.send_header('X-Playback', 'ahead')
+    handler.end_headers()
+    with open(path, 'rb') as fh:
+        fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(256 * 1024, remaining))
+            if not chunk or not safe_write(handler.wfile, chunk):
+                break
+            remaining -= len(chunk)
+
+
+def _serve_direct_slice(handler, direct_read, content_type, start, end, file_size):
+    try:
+        data = direct_read(start, end - start + 1)
+    except Exception:
+        return False
+    if not data:
+        return False
+    end = start + len(data) - 1
+    handler.send_response(206)
+    handler.send_header('Content-Type', content_type)
+    handler.send_header('Content-Length', str(len(data)))
+    handler.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+    handler.send_header('Accept-Ranges', 'bytes')
+    handler.send_header('Cache-Control', 'public, max-age=3600')
+    handler.send_header('X-Playback', 'direct')
+    handler.end_headers()
+    safe_write(handler.wfile, data)
+    return True
+
+
+def _serve_from_ahead(handler, copy, content_type, file_size, start, end, direct_read, priority):
+    """Answer with bytes already on local disk. Cap the slice until the copy finishes."""
+    if start >= file_size or start > end:
+        send_http_empty(handler, 416, extra_headers={'Content-Range': f'bytes */{file_size}'})
+        return
+    end = min(end, file_size - 1)
+    ready = copy.ready_bytes()
+    if start > ready + PLAYBACK_SLICE_BYTES and direct_read is not None:
+        slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
+        if _serve_direct_slice(handler, direct_read, content_type, start, slice_end, file_size):
+            return
+
+    # Block until a full local slice is ready. Answering with a few hundred
+    # KB lets a high-bitrate clip stall again before the next read lands.
+    if not copy.done:
+        slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
+        need = min(file_size, slice_end + 1)
+        if copy.ready_bytes() < need:
+            copy.wait_until(need, PLAYBACK_WAIT_SEC if priority else 1.0)
+
+    ready = copy.ready_bytes()
+    if ready <= start:
+        if priority and copy.error and direct_read is not None:
+            slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
+            if _serve_direct_slice(handler, direct_read, content_type, start, slice_end, file_size):
+                return
+        handler.send_error(503, 'Playback buffer is filling')
+        return
+
+    if copy.done:
+        send_end = min(end, ready - 1)
+    else:
+        send_end = min(end, start + PLAYBACK_SLICE_BYTES - 1, ready - 1)
+    path = copy.local_file()
+    if not path.is_file():
+        handler.send_error(503, 'Playback buffer is filling')
+        return
+    _send_file_range(handler, path, content_type, start, send_end, file_size)
+
+
+def _serve_video_ahead(handler, filepath):
+    """Serve a local (often cloud-backed) video from a read-ahead copy."""
+    filepath = Path(filepath)
+    try:
+        st = filepath.stat()
+    except OSError:
+        handler.send_error(404)
+        return
+    file_size = st.st_size
+    try:
+        resolved = str(filepath.resolve())
+    except OSError:
+        resolved = str(filepath)
+    key = hashlib.md5(f'{resolved}|{file_size}|{getattr(st, "st_mtime_ns", st.st_mtime)}'.encode()).hexdigest()
+    dest = STREAM_CACHE_DIR / (key + filepath.suffix.lower())
+    priority = _request_is_playback(handler)
+    if not priority and _other_playback_active(key):
+        existing = _ahead_copies.get(key)
+        if not existing or existing.ready_bytes() <= 0:
+            handler.send_error(503, 'Playback is busy')
+            return
+    # Claim the read before the copy thread starts, so a previous clip
+    # cannot win the race and leave this request with no reader.
+    if priority:
+        _prefer_key(key)
+    copy = _ensure_ahead(key, file_size, dest, _file_read_at(filepath))
+    if priority or _ahead_preferred in (None, copy.key):
+        copy.touch()
+    content_type = mimetypes.guess_type(str(filepath))[0] or 'application/octet-stream'
+    parsed = parse_range_header(handler.headers.get('Range'), file_size)
+    if parsed == 'unsatisfiable':
+        send_http_empty(handler, 416, extra_headers={'Content-Range': f'bytes */{file_size}'})
+        return
+    direct = _file_direct(filepath)
+    if not parsed:
+        if copy.done:
+            _serve_ranged_file_body(handler, copy.local_file())
+            return
+        _serve_from_ahead(handler, copy, content_type, file_size, 0, file_size - 1, direct, priority)
+        return
+    start, end = parsed
+    _serve_from_ahead(handler, copy, content_type, file_size, start, end, direct, priority)
+
+
+def _serve_drive_video_ahead(handler, meta, file_size, content_type):
+    """Download a Drive video ahead of the player and serve local slices."""
+    file_id = meta.get('id')
+    if not file_id or file_size <= 0:
+        handler.send_error(404)
+        return
+    suffix = Path(meta.get('name') or 'video.mp4').suffix.lower() or '.mp4'
+    if suffix not in VIDEO_EXTENSIONS:
+        suffix = '.mp4'
+    safe = re.sub(r'[^A-Za-z0-9_-]', '_', str(file_id))[:80]
+    dest = STREAM_CACHE_DIR / f'drive-{safe}-{int(file_size)}{suffix}'
+    key = f'drive:{file_id}:{int(file_size)}'
+    priority = _request_is_playback(handler)
+    if not priority and _other_playback_active(key):
+        existing = _ahead_copies.get(key)
+        if not existing or existing.ready_bytes() <= 0:
+            handler.send_error(503, 'Playback is busy')
+            return
+    seed = b''
+    cached = get_drive_prefix_cache(file_id, file_size)
+    if cached:
+        try:
+            seed = Path(cached[0]).read_bytes()[:int(cached[1])]
+        except OSError:
+            seed = b''
+    if priority:
+        _prefer_key(key)
+    copy = _ensure_ahead(key, file_size, dest, _drive_read_at(file_id), seed_bytes=seed or None)
+    if priority or _ahead_preferred in (None, copy.key):
+        copy.touch()
+    parsed = parse_range_header(handler.headers.get('Range'), file_size)
+    if parsed == 'unsatisfiable':
+        send_http_empty(handler, 416, extra_headers={'Content-Range': f'bytes */{file_size}'})
+        return
+    direct = _drive_read_at(file_id)
+    if not parsed:
+        if copy.done:
+            _serve_ranged_file_body(handler, copy.local_file())
+            return
+        _serve_from_ahead(
+            handler, copy, content_type, file_size, 0, file_size - 1, direct, priority,
+        )
+        return
+    start, end = parsed
+    _serve_from_ahead(handler, copy, content_type, file_size, start, end, direct, priority)
 
 
 _thumb_memory = OrderedDict()
@@ -3962,6 +4446,21 @@ def serve_ranged_file(handler, filepath):
         handler.send_error(404)
         return
 
+    try:
+        file_size = filepath.stat().st_size
+    except OSError:
+        handler.send_error(404)
+        return
+    # Videos are copied onto local disk ahead of the playhead. Images and
+    # files that are already a local cache copy stream directly.
+    if (
+        filepath.suffix.lower() in VIDEO_EXTENSIONS
+        and file_size >= PLAYBACK_MIN_BYTES
+        and not _is_local_cache(filepath)
+    ):
+        _serve_video_ahead(handler, filepath)
+        return
+
     with _active_streams_lock:
         _active_streams += 1
     try:
@@ -4039,6 +4538,11 @@ def serve_drive_media(handler, rel_path):
     parsed = parse_range_header(range_header, file_size) if file_size else None
     if parsed == 'unsatisfiable':
         send_http_empty(handler, 416, extra_headers={'Content-Range': f'bytes */{file_size}'})
+        return
+
+    name_suffix = Path(meta.get('name') or rel_path).suffix.lower()
+    if name_suffix in VIDEO_EXTENSIONS and file_size >= PLAYBACK_MIN_BYTES:
+        _serve_drive_video_ahead(handler, meta, file_size, content_type)
         return
 
     cached = get_drive_prefix_cache(meta['id'], file_size) if file_size else None

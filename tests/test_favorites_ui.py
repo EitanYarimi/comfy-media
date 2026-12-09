@@ -49,7 +49,7 @@ class FavoritesMarkupTests(unittest.TestCase):
         self.assertIn('id="pageControls"', src)
         self.assertIn('id="zoomResetBtn"', src)
         self.assertIn('webkitEnterFullscreen', src)
-        self.assertIn("const APP_BUILD = '2026-12-09-random-delete'", src)
+        self.assertIn("const APP_BUILD = '2026-12-09-playback'", src)
         self.assertIn('header.menu-open .controls { display: flex; }', src)
         self.assertNotIn('.modal-close--fs,\n            .modal-close--fit {\n                display: none;', src)
         photos = (ROOT / 'photos.html').read_text()
@@ -82,6 +82,19 @@ class FavoritesMarkupTests(unittest.TestCase):
         self.assertIn('def shaped_page', server)
         self.assertIn("bare == '/api/shapes'", server)
         self.assertIn("'narrow': 'vertical'", server)
+
+    def test_playback_loader_tracks_buffering(self):
+        src = (ROOT / 'index.html').read_text()
+        self.assertIn('function playbackSrc', src)
+        self.assertIn('function bindModalBuffering', src)
+        self.assertIn('player.onwaiting', src)
+        self.assertIn('player.onstalled', src)
+        self.assertIn('function maybePrefetchAhead', src)
+        self.assertIn("play=1", src)
+        self.assertNotIn('prefetchNextVideo();\n        }, 300);', src)
+        server = (ROOT / 'video_server.py').read_text()
+        self.assertIn('def _serve_video_ahead', server)
+        self.assertIn('def _serve_drive_video_ahead', server)
 
     def test_random_delete_keeps_going(self):
         src = (ROOT / 'index.html').read_text()

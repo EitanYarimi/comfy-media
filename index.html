@@ -955,11 +955,26 @@
             align-items: center;
             justify-content: center;
             pointer-events: none;
-            z-index: 2;
+            z-index: 5;
+            background: rgba(0, 0, 0, 0.45);
+            border-radius: 12px;
         }
 
         .modal-video-wrap.is-loading .modal-video-loading {
             display: flex;
+        }
+
+        .modal-video-loading .loading-spinner {
+            margin: 0;
+            width: 42px;
+            height: 42px;
+            border-width: 3px;
+        }
+
+        .modal-overlay.is-fs .modal-video-loading,
+        .modal-overlay:fullscreen .modal-video-loading,
+        .modal-overlay:-webkit-full-screen .modal-video-loading {
+            border-radius: 0;
         }
 
         .modal-title {
@@ -1547,8 +1562,8 @@
     <button type="button" class="modal-nav prev" onclick="navigateVideo(-1)" title="Previous" aria-label="Previous video">‹</button>
     <button type="button" class="modal-nav next" onclick="navigateVideo(1)" title="Next" aria-label="Next video">›</button>
     <div class="modal-video-wrap" id="modalVideoWrap">
-        <div class="modal-video-loading" id="modalVideoLoading"><div class="loading-spinner"></div></div>
         <video id="modalVideo" controls controlsList="nofullscreen nodownload" playsinline webkit-playsinline muted preload="metadata" onended="onVideoEnded()" ontimeupdate="updateSlideshowProgress()"></video>
+        <div class="modal-video-loading" id="modalVideoLoading"><div class="loading-spinner"></div></div>
         <!-- Hidden player warms the next clip while the current one plays. -->
         <video id="prefetchVideo" muted playsinline webkit-playsinline preload="auto" style="display:none" aria-hidden="true"></video>
     </div>
@@ -1675,7 +1690,7 @@ function getVideoByVid(vid) {
     return allVideos.find(v => v.name === name);
 }
 const THUMB_URL_VERSION = '4'; // bump when thumb pipeline changes (busts browser cache)
-const APP_BUILD = '2026-12-09-random-delete';
+const APP_BUILD = '2026-12-09-playback';
 let selectMode = false;
 const selectedPaths = new Set();
 const FAVORITES_KEY = 'comfyVideoFavorites';
@@ -3238,8 +3253,9 @@ function updateSlideshowUI() {
 }
 
 function updateSlideshowProgress() {
-    if (!slideshowActive) return;
     const player = document.getElementById('modalVideo');
+    maybePrefetchAhead(player, modalLoadToken);
+    if (!slideshowActive) return;
     const bar = document.getElementById('slideshowProgress');
     if (!player.duration || !isFinite(player.duration)) {
         bar.style.width = '0%';
@@ -3535,6 +3551,54 @@ function setModalLoading(on) {
     document.getElementById('modalVideoWrap').classList.toggle('is-loading', !!on);
 }
 
+function playbackSrc(video, bust) {
+    const raw = (video && video.url) || '';
+    const join = raw.includes('?') ? '&' : '?';
+    let url = raw + join + 'play=1';
+    if (bust) url += '&r=' + Date.now();
+    return url;
+}
+
+function bufferedAhead(player) {
+    try {
+        const t = player.currentTime || 0;
+        for (let i = 0; i < player.buffered.length; i++) {
+            const start = player.buffered.start(i);
+            const end = player.buffered.end(i);
+            if (t >= start - 0.25 && t <= end + 0.05) return Math.max(0, end - t);
+        }
+    } catch (_) {}
+    return 0;
+}
+
+let prefetchArmedFor = 0;
+
+function maybePrefetchAhead(player, token) {
+    if (!player || token !== modalLoadToken || prefetchArmedFor === token) return;
+    const nearEnd = player.duration && isFinite(player.duration) && (player.duration - player.currentTime) < 4;
+    // The next clip shares the Drive read. Wait until this one is actually
+    // ahead, otherwise the second download freezes playback around 10–15s.
+    if (bufferedAhead(player) >= 8 || nearEnd) {
+        prefetchArmedFor = token;
+        prefetchNextVideo();
+    }
+}
+
+function bindModalBuffering(player, token) {
+    player.onwaiting = () => {
+        if (token === modalLoadToken) setModalLoading(true);
+    };
+    player.onstalled = () => {
+        if (token === modalLoadToken) setModalLoading(true);
+    };
+    player.onplaying = () => {
+        if (token === modalLoadToken) setModalLoading(false);
+    };
+    player.onpause = () => {
+        if (token === modalLoadToken && player.readyState >= 2) setModalLoading(false);
+    };
+}
+
 function playVideoByPath(pathEnc) {
     if (slideshowActive) stopSlideshow(false);
     const video = getVideoByPath(pathEnc);
@@ -3608,28 +3672,34 @@ function openModal(video, keepZoom = false) {
     document.body.style.overflow = 'hidden';
     showModalChrome(true);
     setModalLoading(true);
+    bindModalBuffering(player, token);
 
+    const playUrl = playbackSrc(video);
     const absUrl = (() => {
-        try { return new URL(video.url, location.href).href; } catch { return video.url; }
+        try { return new URL(playUrl, location.href).href; } catch { return playUrl; }
     })();
     const needsLoad = player.currentSrc !== absUrl && player.src !== absUrl;
 
     // If the hidden prefetcher already buffered this clip, reuse its element buffer
     // by swapping src from an already-loading URL (HTTP cache + media pipeline).
     const prefetchReady = prefetchEl
-        && (prefetchEl.currentSrc === absUrl || prefetchEl.src === absUrl)
+        && (prefetchEl.currentSrc === absUrl || prefetchEl.src === absUrl || prefetchEl.currentSrc === video.url)
         && prefetchEl.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
 
     const attemptPlay = () => {
         if (token !== modalLoadToken) return;
-        setModalLoading(false);
         const p = player.play();
-        if (p && p.catch) p.catch(() => {});
+        const started = () => {
+            if (token === modalLoadToken && !player.paused) setModalLoading(false);
+        };
+        if (p && p.then) {
+            p.then(started).catch(() => {
+                if (token === modalLoadToken) setModalLoading(false);
+            });
+        } else {
+            started();
+        }
         if (videoFitScreen) updateVideoFitLayout();
-        // Start warming the following clip once playback is underway.
-        setTimeout(() => {
-            if (token === modalLoadToken) prefetchNextVideo();
-        }, 300);
     };
 
     const scheduleRetry = () => {
@@ -3642,7 +3712,7 @@ function openModal(video, keepZoom = false) {
         }
         modalRetryCount++;
         setModalLoading(true);
-        player.src = modalRetryCount > 1 ? video.url + '?r=' + Date.now() : video.url;
+        player.src = playbackSrc(video, modalRetryCount > 1);
         player.load();
         player.addEventListener('canplay', attemptPlay, { once: true });
         player.addEventListener('error', scheduleRetry, { once: true });
@@ -3652,7 +3722,7 @@ function openModal(video, keepZoom = false) {
     player.onerror = null;
 
     if (needsLoad || player.error) {
-        player.src = video.url;
+        player.src = playUrl;
         player.load();
     } else {
         try { player.currentTime = 0; } catch (_) {}
@@ -3666,9 +3736,8 @@ function openModal(video, keepZoom = false) {
         }, { once: true });
         player.addEventListener('canplay', attemptPlay, { once: true });
         player.addEventListener('error', scheduleRetry, { once: true });
-        player.addEventListener('playing', () => setModalLoading(false), { once: true });
         setTimeout(() => {
-            if (token === modalLoadToken && player.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+            if (token === modalLoadToken && player.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
                 attemptPlay();
             }
         }, 12000);
@@ -3695,6 +3764,10 @@ function closeModal() {
     if (slideshowActive) stopSlideshow(false);
     clearVideoPrefetch();
     const player = document.getElementById('modalVideo');
+    player.onwaiting = null;
+    player.onstalled = null;
+    player.onplaying = null;
+    player.onpause = null;
     player.pause(); player.src = ''; player.removeAttribute('poster');
     const overlay = document.getElementById('modalOverlay');
     overlay.classList.remove('active', 'chrome-hidden');
