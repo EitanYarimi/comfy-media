@@ -49,7 +49,7 @@ class FavoritesMarkupTests(unittest.TestCase):
         self.assertIn('id="pageControls"', src)
         self.assertIn('id="zoomResetBtn"', src)
         self.assertIn('webkitEnterFullscreen', src)
-        self.assertIn("const APP_BUILD = '2026-11-02-shape'", src)
+        self.assertIn("const APP_BUILD = '2026-12-09-random-delete'", src)
         self.assertIn('header.menu-open .controls { display: flex; }', src)
         self.assertNotIn('.modal-close--fs,\n            .modal-close--fit {\n                display: none;', src)
         photos = (ROOT / 'photos.html').read_text()
@@ -82,6 +82,14 @@ class FavoritesMarkupTests(unittest.TestCase):
         self.assertIn('def shaped_page', server)
         self.assertIn("bare == '/api/shapes'", server)
         self.assertIn("'narrow': 'vertical'", server)
+
+    def test_random_delete_keeps_going(self):
+        src = (ROOT / 'index.html').read_text()
+        self.assertIn('async function playRandomAfterDelete', src)
+        self.assertIn('fetchServerRandomVideo(deleted.path)', src)
+        photos = (ROOT / 'photos.html').read_text()
+        self.assertIn('async function playRandomPhotoAfterDelete', photos)
+        self.assertIn('fetchServerRandomPhoto(deleted.path)', photos)
 
     def test_recipe_script_is_served_from_the_app_folder(self):
         import video_server

@@ -2417,12 +2417,22 @@ async function deleteFromLightbox() {
         const r = await fetch(photo.url, { method: 'DELETE' });
         if (!r.ok) { alert('Failed to delete'); return; }
     } catch (e) { alert(e.message); return; }
+    const wasRandom = slideshowActive && slideshowRandom;
     photos.splice(currentPhotoIndex, 1);
-    if (slideshowActive) slideshowPlaylist = slideshowPlaylist.filter(p => p !== photo);
+    if (slideshowActive && photos !== slideshowPlaylist) {
+        slideshowPlaylist = slideshowPlaylist.filter(p => p !== photo);
+    }
+    if (slideshowRandomPending && slideshowRandomPending.path === photo.path) {
+        slideshowRandomPending = null;
+    }
     removePhotoFromState(photo);
     setStats(searchMode
         ? `${searchResults.items.length} of ${searchResults.total} results`
         : `${feedCache.items.length} photos`);
+    if (wasRandom) {
+        await playRandomPhotoAfterDelete(photo);
+        return;
+    }
     if (!photos.length) { stopSlideshow(true); return; }
     if (currentPhotoIndex >= photos.length) currentPhotoIndex = 0;
     document.getElementById('lightboxImg').src = getFullSrc(photos[currentPhotoIndex]);
@@ -2431,6 +2441,40 @@ async function deleteFromLightbox() {
         updateSlideshowUI();
         if (!slideshowPaused) scheduleSlideshowAdvance();
     }
+}
+
+async function playRandomPhotoAfterDelete(deleted) {
+    if (slideshowServerRandom) {
+        let next = slideshowRandomPending;
+        slideshowRandomPending = null;
+        if (!next || next.path === deleted.path) {
+            try {
+                next = await fetchServerRandomPhoto(deleted.path);
+            } catch (err) {
+                console.warn('Random next after delete failed', err);
+                next = null;
+            }
+        }
+        if (next && next.path !== deleted.path) {
+            slideshowPlaylist.push(next);
+            showSlideshowPhoto(slideshowPlaylist.length - 1);
+            fetchServerRandomPhoto(next.path).then(p => {
+                if (slideshowActive && slideshowServerRandom) slideshowRandomPending = p;
+            }).catch(() => {});
+            if (!slideshowPaused) scheduleSlideshowAdvance();
+            return;
+        }
+    }
+    const list = slideshowPlaylist;
+    if (!list.length) {
+        stopSlideshow(true);
+        return;
+    }
+    if (currentPhotoIndex >= list.length) {
+        currentPhotoIndex = Math.floor(Math.random() * list.length);
+    }
+    showSlideshowPhoto(currentPhotoIndex);
+    if (!slideshowPaused) scheduleSlideshowAdvance();
 }
 
 // ========== INFO ==========

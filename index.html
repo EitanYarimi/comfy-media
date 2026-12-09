@@ -1675,7 +1675,7 @@ function getVideoByVid(vid) {
     return allVideos.find(v => v.name === name);
 }
 const THUMB_URL_VERSION = '4'; // bump when thumb pipeline changes (busts browser cache)
-const APP_BUILD = '2026-11-02-shape';
+const APP_BUILD = '2026-12-09-random-delete';
 let selectMode = false;
 const selectedPaths = new Set();
 const FAVORITES_KEY = 'comfyVideoFavorites';
@@ -3826,15 +3826,57 @@ async function deleteFromModal() {
     allVideos.splice(allVideos.indexOf(video), 1);
     const fi = filteredVideos.indexOf(video); if (fi > -1) filteredVideos.splice(fi, 1);
     modalPlaylist.splice(currentVideoIndex, 1);
+    if (slideshowRandomPending && slideshowRandomPending.path === video.path) {
+        slideshowRandomPending = null;
+    }
+    slideshowNextIndex = null;
     if (favoritesMode) renderFavorites();
     else {
         const card = document.querySelector(`.video-card[data-vid="${vid}"]`); if (card) card.remove();
         document.getElementById('stats').textContent = `${filteredVideos.length} of ${allVideos.length} videos`;
     }
+    if (slideshowActive && slideshowRandom) {
+        await playRandomAfterDelete(video);
+        return;
+    }
     if (modalPlaylist.length === 0) { closeModal(); return; }
     if (currentVideoIndex >= modalPlaylist.length) currentVideoIndex = 0;
     openModal(modalPlaylist[currentVideoIndex], true);
     if (slideshowActive) updateSlideshowUI();
+}
+
+// Random builds a history and you are always on the latest clip. Deleting that
+// clip used to wrap the index to 0, which replayed the first video of the session.
+async function playRandomAfterDelete(deleted) {
+    if (slideshowServerRandom) {
+        let next = slideshowRandomPending;
+        slideshowRandomPending = null;
+        if (!next || next.path === deleted.path) {
+            try {
+                next = await fetchServerRandomVideo(deleted.path);
+            } catch (err) {
+                console.warn('Random next after delete failed', err);
+                next = null;
+            }
+        }
+        if (next && next.path !== deleted.path) {
+            modalPlaylist.push(next);
+            currentVideoIndex = modalPlaylist.length - 1;
+            openModal(next, true);
+            updateSlideshowUI();
+            prefetchServerRandom();
+            return;
+        }
+    }
+    if (!modalPlaylist.length) {
+        closeModal();
+        return;
+    }
+    if (currentVideoIndex >= modalPlaylist.length) {
+        currentVideoIndex = Math.floor(Math.random() * modalPlaylist.length);
+    }
+    openModal(modalPlaylist[currentVideoIndex], true);
+    updateSlideshowUI();
 }
 
 // ========== PANIC ==========
