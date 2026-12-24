@@ -100,14 +100,16 @@ class PlaybackAheadTests(unittest.TestCase):
         self.assertGreater(max(seen), 50000)
         self.assertEqual(dest.read_bytes(), payload)
 
-    def test_open_range_is_a_local_slice_until_the_copy_finishes(self):
-        payload = bytes(i % 256 for i in range(200_000))
+    def test_open_range_stays_open_until_the_whole_file_is_sent(self):
+        payload = bytes(i % 256 for i in range(400_000))
         src = Path(self.tmp.name) / 'movie.mp4'
         src.write_bytes(payload)
         gate = threading.Event()
+        self.addCleanup(gate.set)
 
         def read_at(offset, n):
-            if offset > 0:
+            # Let the first 280KB land so playback can start, then pause.
+            if offset >= 280_000:
                 gate.wait(5)
             with open(src, 'rb') as fh:
                 fh.seek(offset)
@@ -124,25 +126,45 @@ class PlaybackAheadTests(unittest.TestCase):
             video_server._serve_video_ahead(handler, src)
             box['done'] = True
 
-        thread = threading.Thread(target=serve)
+        thread = threading.Thread(target=serve, daemon=True)
         thread.start()
+        # The copy is paused. The response must not finish early — a short
+        # body makes the player think the clip ended.
+        deadline = time.time() + 2
+        while time.time() < deadline and len(handler.body) < 280_000:
+            time.sleep(0.02)
+        self.assertFalse(box.get('done'))
+        self.assertGreaterEqual(len(handler.body), 280_000)
+        self.assertLess(len(handler.body), len(payload))
+        gate.set()
         thread.join(timeout=3)
         self.assertTrue(box.get('done'), handler.error)
         self.assertEqual(handler.status, 206)
         self.assertEqual(handler.headers_out.get('X-Playback'), 'ahead')
-        length = int(handler.headers_out['Content-Length'])
-        self.assertLess(length, len(payload))
-        self.assertEqual(bytes(handler.body), payload[:length])
-        self.assertTrue(handler.headers_out['Content-Range'].startswith('bytes 0-'))
-        gate.set()
+        self.assertEqual(
+            handler.headers_out['Content-Range'],
+            f'bytes 0-{len(payload) - 1}/{len(payload)}',
+        )
+        self.assertEqual(bytes(handler.body), payload)
         for copy in video_server._ahead_copies.values():
             if copy.thread:
                 copy.thread.join(timeout=3)
 
-        again = _Handler(f'/{src.name}?play=1', 'bytes=0-')
-        video_server._serve_video_ahead(again, src)
-        self.assertEqual(again.status, 206)
-        self.assertEqual(bytes(again.body), payload)
+    def test_finished_copy_is_readable_after_the_part_file_is_renamed(self):
+        payload = b'xyz' * 40000
+        dest = self.cache / 'clip.mp4'
+        dest.write_bytes(payload)
+        copy = video_server._AheadCopy('clip', len(payload), dest, lambda _o, _n: b'')
+        # Rename happens before done is set. Readers must open the final file.
+        copy.ready = len(payload)
+        copy.done = False
+        self.assertEqual(copy.local_file(), dest)
+        handler = _Handler('/clip.mp4?play=1', 'bytes=100-')
+        video_server._serve_from_ahead(
+            handler, copy, 'video/mp4', len(payload), 100, len(payload) - 1, None, True,
+        )
+        self.assertEqual(handler.status, 206)
+        self.assertEqual(bytes(handler.body), payload[100:])
 
     def test_prefetch_does_not_steal_the_playing_read(self):
         src = Path(self.tmp.name) / 'other.mp4'
@@ -213,16 +235,33 @@ class PlaybackAheadTests(unittest.TestCase):
 
         video_server.PLAYBACK_SLICE_BYTES = 4000
         handler = _Handler('/clip.mp4?play=1', 'bytes=0-')
-        video_server._serve_drive_video_ahead(
-            handler,
-            {'id': 'file1', 'name': 'clip.mp4'},
-            len(payload),
-            'video/mp4',
-        )
+        box = {}
+
+        def serve():
+            video_server._serve_drive_video_ahead(
+                handler,
+                {'id': 'file1', 'name': 'clip.mp4'},
+                len(payload),
+                'video/mp4',
+            )
+            box['done'] = True
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(release.set)
+        self.assertTrue(blocked.wait(3))
+        # Prefix bytes can go out, but the response stays open for the rest.
+        self.assertFalse(box.get('done'))
+        release.set()
+        thread.join(timeout=3)
+        self.assertTrue(box.get('done'), handler.error)
         self.assertEqual(handler.status, 206)
         self.assertEqual(handler.headers_out.get('X-Playback'), 'ahead')
-        self.assertEqual(bytes(handler.body), payload[:4000])
-        release.set()
+        self.assertEqual(
+            handler.headers_out['Content-Range'],
+            f'bytes 0-{len(payload) - 1}/{len(payload)}',
+        )
+        self.assertEqual(bytes(handler.body), payload)
         for copy in list(video_server._ahead_copies.values()):
             if copy.thread:
                 copy.thread.join(timeout=3)

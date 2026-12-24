@@ -1198,8 +1198,14 @@ class _AheadCopy:
             return self.size if self.done else self.ready
 
     def local_file(self):
-        if self.done and self.dest.is_file():
-            return self.dest
+        # The copy renames .part to the final file before it sets done.
+        # A reader that still opens .part gets a missing file, and the
+        # player treats that broken response as the clip ending.
+        try:
+            if self.dest.is_file() and self.dest.stat().st_size == self.size:
+                return self.dest
+        except OSError:
+            pass
         return self.part
 
     def seed(self, data):
@@ -1449,7 +1455,7 @@ def _drive_read_at(file_id):
     return read_at
 
 
-def _send_file_range(handler, path, content_type, start, end, file_size):
+def _begin_range(handler, content_type, start, end, file_size, how):
     length = end - start + 1
     handler.send_response(206)
     handler.send_header('Content-Type', content_type)
@@ -1457,76 +1463,105 @@ def _send_file_range(handler, path, content_type, start, end, file_size):
     handler.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
     handler.send_header('Accept-Ranges', 'bytes')
     handler.send_header('Cache-Control', 'public, max-age=3600')
-    handler.send_header('X-Playback', 'ahead')
+    handler.send_header('X-Playback', how)
     handler.end_headers()
-    with open(path, 'rb') as fh:
-        fh.seek(start)
-        remaining = length
-        while remaining > 0:
-            chunk = fh.read(min(256 * 1024, remaining))
-            if not chunk or not safe_write(handler.wfile, chunk):
-                break
-            remaining -= len(chunk)
 
 
-def _serve_direct_slice(handler, direct_read, content_type, start, end, file_size):
-    try:
-        data = direct_read(start, end - start + 1)
-    except Exception:
-        return False
-    if not data:
-        return False
-    end = start + len(data) - 1
-    handler.send_response(206)
-    handler.send_header('Content-Type', content_type)
-    handler.send_header('Content-Length', str(len(data)))
-    handler.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
-    handler.send_header('Accept-Ranges', 'bytes')
-    handler.send_header('Cache-Control', 'public, max-age=3600')
-    handler.send_header('X-Playback', 'direct')
-    handler.end_headers()
-    safe_write(handler.wfile, data)
+def _write_direct_tail(handler, direct_read, offset, end):
+    """Stream a byte range from the source without holding it all in memory."""
+    while offset <= end:
+        want = min(256 * 1024, end - offset + 1)
+        try:
+            data = direct_read(offset, want)
+        except Exception:
+            return False
+        if not data or not safe_write(handler.wfile, data):
+            return False
+        offset += len(data)
     return True
 
 
+def _write_local(handler, path, offset, send_end):
+    """Write path[offset:send_end]. Returns the next offset, or None if the client left."""
+    try:
+        fh = open(path, 'rb')
+    except OSError:
+        return offset
+    with fh:
+        fh.seek(offset)
+        remaining = send_end - offset + 1
+        while remaining > 0:
+            chunk = fh.read(min(256 * 1024, remaining))
+            if not chunk:
+                break
+            if not safe_write(handler.wfile, chunk):
+                return None
+            remaining -= len(chunk)
+            offset += len(chunk)
+    return offset
+
+
 def _serve_from_ahead(handler, copy, content_type, file_size, start, end, direct_read, priority):
-    """Answer with bytes already on local disk. Cap the slice until the copy finishes."""
+    """Stream the range the player asked for.
+
+    A short 206 that stops before the requested end makes the browser treat
+    the clip as finished. It then jumps to the next video or reloads this one
+    from the start. Keep the response open and feed bytes as the local copy
+    grows, so the player sees the real end of the file.
+    """
     if start >= file_size or start > end:
         send_http_empty(handler, 416, extra_headers={'Content-Range': f'bytes */{file_size}'})
         return
     end = min(end, file_size - 1)
     ready = copy.ready_bytes()
-    if start > ready + PLAYBACK_SLICE_BYTES and direct_read is not None:
-        slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
-        if _serve_direct_slice(handler, direct_read, content_type, start, slice_end, file_size):
+    # A seek far past the copy: read that range from the source. Linear play
+    # asks for bytes=0- and is streamed from the local copy below.
+    if start > ready + PLAYBACK_SLICE_BYTES and direct_read is not None and not copy.done:
+        _begin_range(handler, content_type, start, end, file_size, 'direct')
+        _write_direct_tail(handler, direct_read, start, end)
+        return
+
+    min_need = min(end + 1, start + PLAYBACK_MIN_BYTES)
+    if copy.ready_bytes() < min_need and not copy.done and not copy.error:
+        copy.wait_until(min_need, PLAYBACK_WAIT_SEC if priority else 2.0)
+
+    if copy.ready_bytes() <= start and not copy.done:
+        if priority and direct_read is not None:
+            _begin_range(handler, content_type, start, end, file_size, 'direct')
+            _write_direct_tail(handler, direct_read, start, end)
             return
+        handler.send_error(503, 'Playback buffer is filling')
+        return
 
-    # Block until a full local slice is ready. Answering with a few hundred
-    # KB lets a high-bitrate clip stall again before the next read lands.
-    if not copy.done:
-        slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
-        need = min(file_size, slice_end + 1)
-        if copy.ready_bytes() < need:
-            copy.wait_until(need, PLAYBACK_WAIT_SEC if priority else 1.0)
-
-    ready = copy.ready_bytes()
-    if ready <= start:
-        if priority and copy.error and direct_read is not None:
-            slice_end = min(end, start + PLAYBACK_SLICE_BYTES - 1)
-            if _serve_direct_slice(handler, direct_read, content_type, start, slice_end, file_size):
+    _begin_range(handler, content_type, start, end, file_size, 'ahead')
+    offset = start
+    while offset <= end:
+        path = copy.local_file()
+        ready = copy.ready_bytes()
+        if path.is_file() and ready > offset:
+            send_end = min(end, ready - 1)
+            wrote = _write_local(handler, path, offset, send_end)
+            if wrote is None:
                 return
-        handler.send_error(503, 'Playback buffer is filling')
+            if wrote > offset:
+                offset = wrote
+                continue
+        if offset > end:
+            return
+        if copy.done or copy.error:
+            if direct_read is not None and offset <= end:
+                _write_direct_tail(handler, direct_read, offset, end)
+            return
+        wait_for = min(end + 1, offset + PLAYBACK_MIN_BYTES)
+        if copy.wait_until(wait_for, PLAYBACK_WAIT_SEC if priority else 2.0):
+            continue
+        if copy.ready_bytes() > offset:
+            continue
+        # The copy stalled. Finish this response from the source so the
+        # player is not left with a truncated file.
+        if priority and direct_read is not None:
+            _write_direct_tail(handler, direct_read, offset, end)
         return
-
-    if copy.done:
-        send_end = min(end, ready - 1)
-    else:
-        send_end = min(end, start + PLAYBACK_SLICE_BYTES - 1, ready - 1)
-    path = copy.local_file()
-    if not path.is_file():
-        handler.send_error(503, 'Playback buffer is filling')
-        return
-    _send_file_range(handler, path, content_type, start, send_end, file_size)
 
 
 def _serve_video_ahead(handler, filepath):

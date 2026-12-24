@@ -1660,7 +1660,7 @@ function getVideoByVid(vid) {
     return allVideos.find(v => v.name === name);
 }
 const THUMB_URL_VERSION = '4'; // bump when thumb pipeline changes (busts browser cache)
-const APP_BUILD = '2026-12-09-one-loader';
+const APP_BUILD = '2026-12-24-stay';
 let selectMode = false;
 const selectedPaths = new Set();
 const FAVORITES_KEY = 'comfyVideoFavorites';
@@ -3374,7 +3374,25 @@ function advanceSlideshow() {
     openModal(modalPlaylist[next], true);
 }
 
+function playbackReachedEnd(player) {
+    const dur = player && player.duration;
+    if (!player || !dur || !isFinite(dur)) return false;
+    return player.currentTime >= dur - 0.5;
+}
+
 function onVideoEnded() {
+    const player = document.getElementById('modalVideo');
+    // A truncated download fires ended in the middle of the clip. Staying
+    // here keeps the player from jumping to the next video or restarting.
+    if (!playbackReachedEnd(player)) {
+        const at = player ? player.currentTime : 0;
+        if (player && at > 0.2) {
+            try { player.currentTime = Math.max(0, at - 0.05); } catch (_) {}
+            const p = player.play();
+            if (p && p.catch) p.catch(() => {});
+        }
+        return;
+    }
     if (slideshowActive && !slideshowPaused) {
         advanceSlideshow();
         return;
@@ -3649,10 +3667,20 @@ function openModal(video, keepZoom = false) {
             }
             return;
         }
+        // A mid-clip error used to reload from 0, which looked like the
+        // video starting over. Seek back to where it stopped.
+        const resumeAt = player.currentTime || 0;
         modalRetryCount++;
-        player.src = playbackSrc(video, modalRetryCount > 1);
+        player.src = playbackSrc(video, true);
         player.load();
-        player.addEventListener('canplay', attemptPlay, { once: true });
+        const resume = () => {
+            if (token !== modalLoadToken) return;
+            if (resumeAt > 0.5) {
+                try { player.currentTime = resumeAt; } catch (_) {}
+            }
+            attemptPlay();
+        };
+        player.addEventListener('loadedmetadata', resume, { once: true });
         player.addEventListener('error', scheduleRetry, { once: true });
     };
 

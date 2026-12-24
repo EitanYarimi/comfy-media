@@ -49,7 +49,7 @@ class FavoritesMarkupTests(unittest.TestCase):
         self.assertIn('id="pageControls"', src)
         self.assertIn('id="zoomResetBtn"', src)
         self.assertIn('webkitEnterFullscreen', src)
-        self.assertIn("const APP_BUILD = '2026-12-09-one-loader'", src)
+        self.assertIn("const APP_BUILD = '2026-12-24-stay'", src)
         self.assertIn('header.menu-open .controls { display: flex; }', src)
         self.assertNotIn('.modal-close--fs,\n            .modal-close--fit {\n                display: none;', src)
         photos = (ROOT / 'photos.html').read_text()
@@ -86,6 +86,7 @@ class FavoritesMarkupTests(unittest.TestCase):
     def test_playback_loader_tracks_buffering(self):
         src = (ROOT / 'index.html').read_text()
         self.assertIn('function playbackSrc', src)
+        self.assertIn('function playbackReachedEnd', src)
         self.assertIn('function maybePrefetchAhead', src)
         self.assertNotIn('id="modalVideoLoading"', src)
         self.assertNotIn('modal-video-loading', src)
