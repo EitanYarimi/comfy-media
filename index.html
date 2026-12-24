@@ -955,6 +955,23 @@
             text-align: center;
         }
 
+        .modal-resolution {
+            position: absolute;
+            top: calc(58px + env(safe-area-inset-top, 0px));
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 126;
+            color: #eee;
+            font-size: 0.82rem;
+            font-weight: 650;
+            letter-spacing: 0.02em;
+            text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+            pointer-events: none;
+            white-space: nowrap;
+        }
+
+        .modal-resolution:empty { display: none; }
+
         #videoInfoPanel {
             display: none;
             position: fixed;
@@ -1330,6 +1347,10 @@
                 height: 64px;
                 font-size: 1.6rem;
             }
+            .modal-resolution {
+                top: calc(78px + env(safe-area-inset-top, 0px));
+                font-size: 0.75rem;
+            }
             .modal-title {
                 position: absolute;
                 top: calc(58px + env(safe-area-inset-top, 0px));
@@ -1532,6 +1553,7 @@
     </div>
     <button type="button" class="modal-nav prev" onclick="navigateVideo(-1)" title="Previous" aria-label="Previous video">‹</button>
     <button type="button" class="modal-nav next" onclick="navigateVideo(1)" title="Next" aria-label="Next video">›</button>
+    <div class="modal-resolution" id="modalResolution" aria-live="polite"></div>
     <div class="modal-video-wrap" id="modalVideoWrap">
         <video id="modalVideo" controls controlsList="nofullscreen nodownload" playsinline webkit-playsinline muted preload="metadata" onended="onVideoEnded()" ontimeupdate="updateSlideshowProgress()"></video>
         <!-- Hidden player warms the next clip while the current one plays. -->
@@ -1660,7 +1682,7 @@ function getVideoByVid(vid) {
     return allVideos.find(v => v.name === name);
 }
 const THUMB_URL_VERSION = '4'; // bump when thumb pipeline changes (busts browser cache)
-const APP_BUILD = '2026-12-24-resume';
+const APP_BUILD = '2026-12-24-resolution';
 let selectMode = false;
 const selectedPaths = new Set();
 const FAVORITES_KEY = 'comfyVideoFavorites';
@@ -3653,6 +3675,14 @@ function navigateVideo(dir) {
     if (slideshowActive) updateSlideshowUI();
 }
 
+function updateModalResolution(player) {
+    const el = document.getElementById('modalResolution');
+    if (!el) return;
+    const width = player && player.videoWidth;
+    const height = player && player.videoHeight;
+    el.textContent = width && height ? `${width}×${height}` : '';
+}
+
 function openModal(video, keepZoom = false) {
     if (!video) return;
     const token = ++modalLoadToken;
@@ -3669,6 +3699,7 @@ function openModal(video, keepZoom = false) {
     // First open starts muted so autoplay is allowed; next/prev keeps user choice.
     if (!keepZoom) player.muted = true;
     document.getElementById('modalTitle').textContent = video.name;
+    updateModalResolution(null);
     document.getElementById('modalOverlay').classList.add('active');
     document.getElementById('slideshowProgress').style.width = '0%';
     document.body.style.overflow = 'hidden';
@@ -3730,12 +3761,18 @@ function openModal(video, keepZoom = false) {
     playbackWatchTime = -1;
     playbackWatchAt = performance.now();
     bindPlaybackResume(player);
+    if (player.videoWidth && player.videoHeight) updateModalResolution(player);
+    else player.addEventListener('loadedmetadata', () => {
+        if (token === modalLoadToken) updateModalResolution(player);
+    }, { once: true });
 
     if (prefetchReady || player.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
         attemptPlay();
     } else {
         player.addEventListener('loadedmetadata', () => {
-            if (token === modalLoadToken && videoFitScreen) updateVideoFitLayout();
+            if (token !== modalLoadToken) return;
+            updateModalResolution(player);
+            if (videoFitScreen) updateVideoFitLayout();
         }, { once: true });
         player.addEventListener('canplay', attemptPlay, { once: true });
         player.addEventListener('error', scheduleRetry, { once: true });
@@ -3767,6 +3804,7 @@ function closeModal() {
     clearVideoPrefetch();
     const player = document.getElementById('modalVideo');
     player.pause(); player.src = ''; player.removeAttribute('poster');
+    updateModalResolution(null);
     const overlay = document.getElementById('modalOverlay');
     overlay.classList.remove('active', 'chrome-hidden');
     clearTimeout(chromeHideTimer);
