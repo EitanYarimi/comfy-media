@@ -1660,7 +1660,7 @@ function getVideoByVid(vid) {
     return allVideos.find(v => v.name === name);
 }
 const THUMB_URL_VERSION = '4'; // bump when thumb pipeline changes (busts browser cache)
-const APP_BUILD = '2026-12-24-stay';
+const APP_BUILD = '2026-12-24-resume';
 let selectMode = false;
 const selectedPaths = new Set();
 const FAVORITES_KEY = 'comfyVideoFavorites';
@@ -3356,7 +3356,6 @@ async function advanceServerRandom() {
     currentVideoIndex = modalPlaylist.length - 1;
     openModal(next, true);
     updateSlideshowUI();
-    prefetchServerRandom();
 }
 
 function advanceSlideshow() {
@@ -3482,7 +3481,6 @@ async function startSlideshow(random = false, orientation = null) {
             currentVideoIndex = 0;
             openModal(video);
             updateSlideshowUI();
-            prefetchServerRandom();
         } catch (err) {
             if (stats) stats.textContent = prevStats;
             alert('Random failed: ' + err.message);
@@ -3556,6 +3554,41 @@ function bufferedAhead(player) {
 }
 
 let prefetchArmedFor = 0;
+
+let playbackWatchTime = -1;
+let playbackWatchAt = 0;
+let playbackNudgeAt = 0;
+
+function resumeStalledPlayback() {
+    const player = document.getElementById('modalVideo');
+    const overlay = document.getElementById('modalOverlay');
+    if (!player || !overlay || !overlay.classList.contains('active')) return;
+    // A slow read can make the player stop and stay stopped even after the
+    // next seconds have arrived. play() alone does not restart it; seeking
+    // to the same spot does. Random hits this on every cold clip.
+    if (player.paused || player.ended || player.seeking) return;
+    if (slideshowActive && slideshowPaused) return;
+    const now = performance.now();
+    if (player.currentTime > playbackWatchTime + 0.05) {
+        playbackWatchTime = player.currentTime;
+        playbackWatchAt = now;
+        return;
+    }
+    if (now - playbackWatchAt < 600 || now - playbackNudgeAt < 800) return;
+    if (bufferedAhead(player) < 0.4) return;
+    playbackNudgeAt = now;
+    try { player.currentTime = player.currentTime; } catch (_) {}
+    const play = player.play();
+    if (play && play.catch) play.catch(() => {});
+}
+
+function bindPlaybackResume(player) {
+    if (!player || player.dataset.resumeBound) return;
+    player.dataset.resumeBound = '1';
+    player.addEventListener('waiting', resumeStalledPlayback);
+    player.addEventListener('stalled', resumeStalledPlayback);
+    setInterval(resumeStalledPlayback, 400);
+}
 
 function maybePrefetchAhead(player, token) {
     if (!player || token !== modalLoadToken || prefetchArmedFor === token) return;
@@ -3693,6 +3726,10 @@ function openModal(video, keepZoom = false) {
     } else {
         try { player.currentTime = 0; } catch (_) {}
     }
+
+    playbackWatchTime = -1;
+    playbackWatchAt = performance.now();
+    bindPlaybackResume(player);
 
     if (prefetchReady || player.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA) {
         attemptPlay();
@@ -3898,7 +3935,6 @@ async function playRandomAfterDelete(deleted) {
             currentVideoIndex = modalPlaylist.length - 1;
             openModal(next, true);
             updateSlideshowUI();
-            prefetchServerRandom();
             return;
         }
     }

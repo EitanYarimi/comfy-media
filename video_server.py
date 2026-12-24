@@ -4900,6 +4900,11 @@ class VideoHandler(SimpleHTTPRequestHandler):
                 # Local files are already on disk; nothing to warm.
                 respond_json(self, {'ok': True, 'cached': True, 'mode': 'local'})
                 return
+            # Random asks for the next clip immediately. Warming it now opens a
+            # second Drive read and the clip on screen freezes.
+            if _other_playback_active(''):
+                respond_json(self, {'ok': True, 'cached': False, 'deferred': True})
+                return
             drive = get_drive_storage()
             meta = drive.get_meta(rel)
             if not meta:
